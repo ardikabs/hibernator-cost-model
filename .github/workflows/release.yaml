@@ -1,5 +1,8 @@
 name: Release
 
+run-name: >-
+  Release - ${{ inputs.date != '' && format('v1-{0}', inputs.date) || 'v1' }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -85,3 +88,13 @@ jobs:
             org.opencontainers.image.description=Pre-built cloud pricing rate cards (v1 schema) for Hibernator Operator
             org.opencontainers.image.version=v1-${{ steps.tags.outputs.date }}
             org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### Published \`v1-${{ steps.tags.outputs.date }}\`"
+            echo ""
+            echo "- **Pinned tag:** \`${IMAGE_NAME}:v1-${{ steps.tags.outputs.date }}\`"
+            echo "- **Floating tag:** \`${IMAGE_NAME}:v1\`"
+            echo "- **Regions:** $(ls dist/rates/aws/*.json | wc -l | tr -d ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -16,9 +16,12 @@ import (
 	v1 "github.com/ardikabs/hibernator/api/costmodel/v1"
 )
 
-// hourlyUnit is the only unit accepted for an on-demand price dimension: any
-// other unit (GB-month, Quantity, ...) would be a misread of a non-instance row.
-const hourlyUnit = "Hrs"
+// isHourlyUnit reports whether an on-demand price dimension unit is hourly.
+// AWS uses "Hrs" in most regions and "Hours" in some newer regional price lists
+// (e.g. ap-south-2); any non-hourly unit (GB-Mo, Quantity, ...) is still rejected.
+func isHourlyUnit(unit string) bool {
+	return unit == "Hrs" || unit == "Hours"
+}
 
 // VariantRates holds hourly USD rates for one region, indexed [variantKey][sku].
 type VariantRates map[string]map[string]float64
@@ -407,8 +410,8 @@ func hourlyRate(sku string, terms map[string]onDemandTerm) (rate float64, ok boo
 	}
 
 	for _, d := range dims {
-		if d.Unit != hourlyUnit {
-			return 0, false, fmt.Errorf("sku %s: price unit %q, want %q", sku, d.Unit, hourlyUnit)
+		if !isHourlyUnit(d.Unit) {
+			return 0, false, fmt.Errorf("sku %s: price unit %q, want hourly (Hrs or Hours)", sku, d.Unit)
 		}
 		usd, found := d.PricePerUnit["USD"]
 		if !found {

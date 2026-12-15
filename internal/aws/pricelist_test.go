@@ -189,6 +189,22 @@ func TestParse_RejectsAmbiguousPriceDimensions(t *testing.T) {
 	}
 }
 
+func TestParse_AcceptsHoursUnit(t *testing.T) {
+	doc := ec2Doc(
+		ec2Linux("A", "m5.large"),
+		priceTerm("A", "Hours", "0.0960000000"),
+	)
+
+	got, _, err := ParseEC2PriceList(strings.NewReader(doc))
+	if err != nil {
+		t.Fatalf("ParseEC2PriceList: %v", err)
+	}
+	want := VariantRates{"os=linux": {"m5.large": 0.096}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rates = %v, want %v", got, want)
+	}
+}
+
 func TestParse_RejectsNonHourlyOrNonUSDPrice(t *testing.T) {
 	nonHourly := priceTerm("X", "Quantity", "0.1")
 	nonUSD := `"X":{"X.T":{"offerTermCode":"T","sku":"X","priceDimensions":{"X.T.A":{"unit":"Hrs","pricePerUnit":{"CNY":"0.1"}}}}}`
