@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Optional snapshot date tag override (YYYYMMDD, defaults to today UTC)"
+        required: false
+        type: string
+      regions:
+        description: "Comma-separated AWS regions or 'all'"
+        required: false
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/hibernator-cost-model
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          tag_date="${{ inputs.date }}"
+          if [ -z "${tag_date}" ]; then
+            tag_date="$(date -u +%Y%m%d)"
+          fi
+          if ! [[ "${tag_date}" =~ ^[0-9]{8}$ ]]; then
+            echo "error: date must be YYYYMMDD, got '${tag_date}'" >&2
+            exit 1
+          fi
+          version="${tag_date:0:4}-${tag_date:4:2}-${tag_date:6:2}"
+          echo "date=${tag_date}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tags=${IMAGE_NAME}:v1-${tag_date},${IMAGE_NAME}:v1" >> "$GITHUB_OUTPUT"
+
+      - name: Generate rate cards
+        run: |
+          go run ./cmd/generate \
+            --output-dir dist/rates \
+            --regions "${{ inputs.regions || 'all' }}" \
+            --version "${{ steps.tags.outputs.version }}" \
+            --concurrency 2
+
+      - name: Verify generated bundle
+        run: |
+          test -f dist/rates/manifest.json
+          ls -lh dist/rates/aws/
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push OCI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Pre-built cloud pricing rate cards (v1 schema) for Hibernator Operator
+            org.opencontainers.image.version=v1-${{ steps.tags.outputs.date }}
+            org.opencontainers.image.licenses=Apache-2.0
