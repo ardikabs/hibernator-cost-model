@@ -297,9 +297,10 @@ func (f *Fetcher) FetchLatest(ctx context.Context, anchorRegion string) (LatestV
 	}
 
 	return LatestVersions{
-		AmazonEC2:   ec2Ver,
-		AmazonRDS:   rdsVer,
-		SpotAdvisor: spotVer,
+		AnchorRegion: anchorRegion,
+		AmazonEC2:    ec2Ver,
+		AmazonRDS:    rdsVer,
+		SpotAdvisor:  spotVer,
 	}, nil
 }
 

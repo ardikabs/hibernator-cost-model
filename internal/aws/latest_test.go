@@ -16,6 +16,7 @@ import (
 func TestParseLatest_RoundTripAndComments(t *testing.T) {
 	input := `
 # comment line
+AnchorRegion = ap-southeast-3
 AmazonEC2=20261214215958
 AmazonRDS = 20261214210433
 SpotAdvisor=2026-03-20
@@ -26,16 +27,17 @@ UnknownOffer=ignored
 		t.Fatalf("ParseLatest: %v", err)
 	}
 	want := LatestVersions{
-		AmazonEC2:   "20261214215958",
-		AmazonRDS:   "20261214210433",
-		SpotAdvisor: "2026-03-20",
+		AnchorRegion: "ap-southeast-3",
+		AmazonEC2:    "20261214215958",
+		AmazonRDS:    "20261214210433",
+		SpotAdvisor:  "2026-03-20",
 	}
-	if !got.Equal(want) {
+	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 
 	formatted := got.Format()
-	wantFmt := "AmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n"
+	wantFmt := "AnchorRegion=ap-southeast-3\nAmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n"
 	if formatted != wantFmt {
 		t.Errorf("Format() = %q, want %q", formatted, wantFmt)
 	}
@@ -44,8 +46,20 @@ UnknownOffer=ignored
 	if err != nil {
 		t.Fatalf("reparse: %v", err)
 	}
-	if !reparsed.Equal(want) {
+	if reparsed != want {
 		t.Errorf("reparsed = %+v, want %+v", reparsed, want)
+	}
+}
+
+func TestLatestVersions_FormatOmitsEmptyAnchorRegion(t *testing.T) {
+	v := LatestVersions{
+		AmazonEC2:   "20261214215958",
+		AmazonRDS:   "20261214210433",
+		SpotAdvisor: "2026-03-20",
+	}
+	want := "AmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n"
+	if got := v.Format(); got != want {
+		t.Errorf("Format() = %q, want %q", got, want)
 	}
 }
 
@@ -100,14 +114,16 @@ func TestReadLatestFile_ExistingWithoutTrailingNewline(t *testing.T) {
 
 func TestLatestVersions_Changes(t *testing.T) {
 	prev := LatestVersions{
-		AmazonEC2:   "20261214215958",
-		AmazonRDS:   "20261214210433",
-		SpotAdvisor: "2026-03-20",
+		AnchorRegion: "ap-southeast-3",
+		AmazonEC2:    "20261214215958",
+		AmazonRDS:    "20261214210433",
+		SpotAdvisor:  "2026-03-20",
 	}
 	next := LatestVersions{
-		AmazonEC2:   "20261220000000",
-		AmazonRDS:   "20261214210433",
-		SpotAdvisor: "2026-04-01",
+		AnchorRegion: "us-east-1",
+		AmazonEC2:    "20261220000000",
+		AmazonRDS:    "20261214210433",
+		SpotAdvisor:  "2026-04-01",
 	}
 	got := prev.Changes(next)
 	want := []string{
@@ -116,5 +132,26 @@ func TestLatestVersions_Changes(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Changes = %v, want %v", got, want)
+	}
+}
+
+func TestLatestVersions_EqualIgnoresAnchorRegion(t *testing.T) {
+	a := LatestVersions{
+		AnchorRegion: "ap-southeast-3",
+		AmazonEC2:    "20261214215958",
+		AmazonRDS:    "20261214210433",
+		SpotAdvisor:  "2026-03-20",
+	}
+	b := LatestVersions{
+		AnchorRegion: "us-east-1",
+		AmazonEC2:    "20261214215958",
+		AmazonRDS:    "20261214210433",
+		SpotAdvisor:  "2026-03-20",
+	}
+	if !a.Equal(b) {
+		t.Errorf("Equal(%+v, %+v) = false, want true (AnchorRegion is informational)", a, b)
+	}
+	if diffs := a.Changes(b); len(diffs) != 0 {
+		t.Errorf("Changes(%+v, %+v) = %v, want empty", a, b, diffs)
 	}
 }

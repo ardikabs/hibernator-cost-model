@@ -53,7 +53,7 @@ func main() {
 	flag.StringVar(&cfg.spotURL, "spot-url", aws.DefaultSpotURL, "AWS Spot Advisor JSON URL")
 	flag.BoolVar(&cfg.allowPartial, "allow-partial", false, "Continue if individual regions or Spot Advisor fail")
 	flag.StringVar(&cfg.latestFile, "latest-file", "", "Optional LATEST version tracking file; skips generation when anchor region and Spot Advisor are unchanged")
-	flag.StringVar(&cfg.anchorRegion, "anchor-region", aws.DefaultAnchorRegion, "AWS region used as the version check anchor when --latest-file is set")
+	flag.StringVar(&cfg.anchorRegion, "anchor-region", "", "AWS region used as the version check anchor when --latest-file is set (defaults to LATEST AnchorRegion, then us-east-1)")
 	flag.BoolVar(&cfg.force, "force", false, "Force fresh generation even when --latest-file matches upstream versions")
 	flag.Parse()
 
@@ -89,25 +89,25 @@ func runWithFetcher(ctx context.Context, cfg config, fetcher aws.RateFetcher, no
 	sp := newSpinner(stderr, isTerminal(stderr))
 	defer sp.Stop()
 
-	anchorRegion := strings.TrimSpace(cfg.anchorRegion)
-	if anchorRegion == "" {
-		anchorRegion = aws.DefaultAnchorRegion
-	}
-
 	var (
+		anchorRegion   string
+		anchorLabel    string
 		currentLatest  aws.LatestVersions
 		upstreamLatest aws.LatestVersions
 		hasLatest      bool
 	)
 	if cfg.latestFile != "" {
-		if !v1.ValidRegion(anchorRegion) {
-			return fmt.Errorf("invalid anchor-region %q", anchorRegion)
-		}
 		var err error
 		currentLatest, hasLatest, err = aws.ReadLatestFile(cfg.latestFile)
 		if err != nil {
 			return err
 		}
+
+		anchorRegion = resolveAnchorRegion(cfg.anchorRegion, currentLatest, hasLatest)
+		if !v1.ValidRegion(anchorRegion) {
+			return fmt.Errorf("invalid anchor-region %q", anchorRegion)
+		}
+		anchorLabel = formatAnchorLabel(anchorRegion, currentLatest, hasLatest)
 
 		sp.SetStatus(fmt.Sprintf("Checking upstream versions (anchor=%s)...", anchorRegion))
 		upstreamLatest, err = fetcher.FetchLatest(ctx, anchorRegion)
@@ -117,16 +117,16 @@ func runWithFetcher(ctx context.Context, cfg config, fetcher aws.RateFetcher, no
 
 		if !cfg.force && hasLatest && currentLatest.Equal(upstreamLatest) {
 			sp.Stop()
-			fmt.Fprintf(stdout, "up to date (anchor=%s): %s\n", anchorRegion, upstreamLatest)
+			fmt.Fprintf(stdout, "up to date (%s): %s\n", anchorLabel, upstreamLatest)
 			return nil
 		}
 		switch {
 		case cfg.force:
-			sp.Printf(stdout, "forcing generation (anchor=%s): %s\n", anchorRegion, upstreamLatest)
+			sp.Printf(stdout, "forcing generation (%s): %s\n", anchorLabel, upstreamLatest)
 		case !hasLatest:
-			sp.Printf(stdout, "latest file %s not found; generating fresh rate cards (anchor=%s): %s\n", cfg.latestFile, anchorRegion, upstreamLatest)
+			sp.Printf(stdout, "latest file %s not found; generating fresh rate cards (%s): %s\n", cfg.latestFile, anchorLabel, upstreamLatest)
 		default:
-			sp.Printf(stdout, "upstream changes detected (anchor=%s): %s\n", anchorRegion, strings.Join(currentLatest.Changes(upstreamLatest), ", "))
+			sp.Printf(stdout, "upstream changes detected (%s): %s\n", anchorLabel, strings.Join(currentLatest.Changes(upstreamLatest), ", "))
 		}
 	}
 
@@ -253,9 +253,29 @@ func runWithFetcher(ctx context.Context, cfg config, fetcher aws.RateFetcher, no
 	sp.Stop()
 	fmt.Fprintf(stdout, "generated manifest.json (version=%s, regions=%d)\n", manifest.Version, len(manifest.Providers["aws"].Regions))
 	if cfg.latestFile != "" {
-		fmt.Fprintf(stdout, "updated %s (%s)\n", cfg.latestFile, recordedLatest)
+		fmt.Fprintf(stdout, "updated %s (%s): %s\n", cfg.latestFile, anchorLabel, recordedLatest)
 	}
 	return nil
+}
+
+func resolveAnchorRegion(configured string, current aws.LatestVersions, hasCurrent bool) string {
+	if r := strings.TrimSpace(configured); r != "" {
+		return r
+	}
+	if hasCurrent {
+		if r := strings.TrimSpace(current.AnchorRegion); r != "" {
+			return r
+		}
+	}
+	return aws.DefaultAnchorRegion
+}
+
+func formatAnchorLabel(anchorRegion string, current aws.LatestVersions, hasCurrent bool) string {
+	prev := strings.TrimSpace(current.AnchorRegion)
+	if hasCurrent && prev != "" && prev != anchorRegion {
+		return fmt.Sprintf("anchor=%s, changed from %s", anchorRegion, prev)
+	}
+	return fmt.Sprintf("anchor=%s", anchorRegion)
 }
 
 func resolveRecordedLatest(
@@ -267,6 +287,7 @@ func resolveRecordedLatest(
 	spotSource v1.SourceEntry,
 ) aws.LatestVersions {
 	next := upstream
+	next.AnchorRegion = anchorRegion
 	if card, ok := slices[anchorRegion]; ok && card.Source != nil {
 		for _, e := range card.Source.Entries {
 			switch e.Offer {

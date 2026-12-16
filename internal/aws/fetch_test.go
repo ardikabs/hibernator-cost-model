@@ -670,11 +670,12 @@ func TestFetchLatest_ExtractsAnchorRegionAndSpotHead(t *testing.T) {
 		t.Fatalf("FetchLatest(us-east-1): %v", err)
 	}
 	wantDefault := LatestVersions{
-		AmazonEC2:   fixtureEC2Version,
-		AmazonRDS:   fixtureRDSVersion,
-		SpotAdvisor: "2026-03-20",
+		AnchorRegion: DefaultAnchorRegion,
+		AmazonEC2:    fixtureEC2Version,
+		AmazonRDS:    fixtureRDSVersion,
+		SpotAdvisor:  "2026-03-20",
 	}
-	if !gotDefault.Equal(wantDefault) {
+	if gotDefault != wantDefault {
 		t.Errorf("us-east-1 versions = %+v, want %+v", gotDefault, wantDefault)
 	}
 
@@ -696,11 +697,12 @@ func TestFetchLatest_ExtractsAnchorRegionAndSpotHead(t *testing.T) {
 		t.Fatalf("FetchLatest(ap-southeast-3): %v", err)
 	}
 	wantCustom := LatestVersions{
-		AmazonEC2:   "20261215010101",
-		AmazonRDS:   "20261215020202",
-		SpotAdvisor: "2026-03-20",
+		AnchorRegion: "ap-southeast-3",
+		AmazonEC2:    "20261215010101",
+		AmazonRDS:    "20261215020202",
+		SpotAdvisor:  "2026-03-20",
 	}
-	if !gotCustom.Equal(wantCustom) {
+	if gotCustom != wantCustom {
 		t.Errorf("ap-southeast-3 versions = %+v, want %+v", gotCustom, wantCustom)
 	}
 }

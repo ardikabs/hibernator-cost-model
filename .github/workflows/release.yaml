@@ -21,7 +21,7 @@ on:
         default: "all"
         type: string
       anchor_region:
-        description: "AWS region for LATEST check (or 'default' for vars.ANCHOR_REGION / us-east-1)"
+        description: "AWS region for LATEST check (or 'default' for vars.ANCHOR_REGION / LATEST / us-east-1)"
         required: false
         default: "default"
         type: string
@@ -76,22 +76,36 @@ jobs:
         env:
           TARGET_REGIONS: ${{ inputs.regions || 'all' }}
           TARGET_VERSION: ${{ steps.tags.outputs.version }}
-          ANCHOR_REGION: ${{ (inputs.anchor_region != '' && inputs.anchor_region != 'default') && inputs.anchor_region || vars.ANCHOR_REGION || 'us-east-1' }}
+          ANCHOR_REGION: ${{ (inputs.anchor_region != '' && inputs.anchor_region != 'default') && inputs.anchor_region || vars.ANCHOR_REGION || '' }}
           FORCE_GENERATE: ${{ inputs.force == true && 'true' || 'false' }}
         run: |
+          previous_anchor=""
+          if [ -f LATEST ]; then
+            previous_anchor="$(awk -F= '/^[[:space:]]*AnchorRegion[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' LATEST)"
+          fi
+
           args=(
             --output-dir dist/rates
             --regions "${TARGET_REGIONS}"
             --version "${TARGET_VERSION}"
             --concurrency 2
             --latest-file LATEST
-            --anchor-region "${ANCHOR_REGION}"
           )
+          if [ -n "${ANCHOR_REGION}" ]; then
+            args+=(--anchor-region "${ANCHOR_REGION}")
+          fi
           if [ "${FORCE_GENERATE}" = "true" ]; then
             args+=(--force)
           fi
           go run ./cmd/generate "${args[@]}"
-          echo "anchor_region=${ANCHOR_REGION}" >> "$GITHUB_OUTPUT"
+
+          effective_anchor="${ANCHOR_REGION}"
+          if [ -z "${effective_anchor}" ] && [ -f LATEST ]; then
+            effective_anchor="$(awk -F= '/^[[:space:]]*AnchorRegion[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' LATEST)"
+          fi
+          effective_anchor="${effective_anchor:-us-east-1}"
+          echo "anchor_region=${effective_anchor}" >> "$GITHUB_OUTPUT"
+          echo "previous_anchor_region=${previous_anchor}" >> "$GITHUB_OUTPUT"
           if [ -f dist/rates/manifest.json ]; then
             echo "generated=true" >> "$GITHUB_OUTPUT"
           else
@@ -151,7 +165,12 @@ jobs:
         env:
           GENERATED: ${{ steps.generate.outputs.generated }}
           ANCHOR_REGION: ${{ steps.generate.outputs.anchor_region }}
+          PREVIOUS_ANCHOR_REGION: ${{ steps.generate.outputs.previous_anchor_region }}
         run: |
+          anchor_note="\`${ANCHOR_REGION}\`"
+          if [ -n "${PREVIOUS_ANCHOR_REGION}" ] && [ "${PREVIOUS_ANCHOR_REGION}" != "${ANCHOR_REGION}" ]; then
+            anchor_note="\`${ANCHOR_REGION}\` (changed from \`${PREVIOUS_ANCHOR_REGION}\`)"
+          fi
           {
             if [ "${GENERATED}" = "true" ]; then
               echo "### Published \`v1-${{ steps.tags.outputs.date }}\`"
@@ -159,11 +178,11 @@ jobs:
               echo "- **Pinned tag:** \`${IMAGE_NAME}:v1-${{ steps.tags.outputs.date }}\`"
               echo "- **Floating tag:** \`${IMAGE_NAME}:v1\`"
               echo "- **Regions:** $(ls dist/rates/aws/*.json | wc -l | tr -d ' ')"
-              echo "- **Anchor region:** \`${ANCHOR_REGION}\`"
+              echo "- **Anchor region:** ${anchor_note}"
             else
               echo "### Skipped — rate cards are up to date"
               echo ""
-              echo "- **Anchor region:** \`${ANCHOR_REGION}\`"
+              echo "- **Anchor region:** ${anchor_note}"
             fi
             if [ -f LATEST ]; then
               echo ""

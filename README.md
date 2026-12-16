@@ -85,8 +85,8 @@ Releases run on a weekly schedule (every Sunday at `00:00` UTC) and can also be 
 Before downloading regional price lists, `cmd/generate` checks upstream `AmazonEC2` and `AmazonRDS` versions (via `region_index.json` for a configurable anchor region) plus the `SpotAdvisor` `Last-Modified` date against the repository's [`LATEST`](LATEST) file:
 
 - If all three match `LATEST` (and `force` is not set), generation and image publishing are skipped.
-- If any upstream source changed (or `force` is enabled), the workflow builds fresh rate cards, pushes two multi-arch OCI tags pointing to the same manifest, and commits the updated `LATEST` file to `main` with `chore(release): v1-YYYYMMDD [skip ci]`.
-- The anchor region defaults to `us-east-1` and can be configured via the repository variable `ANCHOR_REGION` (for scheduled runs) or the `anchor_region` workflow input (for manual runs).
+- If any upstream source changed (or `force` is enabled), the workflow builds fresh rate cards, pushes two multi-arch OCI tags pointing to the same manifest, and commits the updated `LATEST` file (including the effective `AnchorRegion`) to `main` with `chore(release): v1-YYYYMMDD [skip ci]`.
+- Anchor region precedence is: `anchor_region` workflow input / `--anchor-region` CLI flag > repository variable `ANCHOR_REGION` > `AnchorRegion` recorded in `LATEST` > `us-east-1`. `AnchorRegion` in `LATEST` is informational reference metadata (changing it does not trigger a rebuild on its own, and any change from the previously recorded anchor region is noted in CLI output and the job summary).
 
 Published OCI tags:
 
@@ -157,8 +157,10 @@ go run ./cmd/generate --output-dir dist/rates --regions us-east-1,eu-west-1
 # All commercial/GovCloud USD regions discovered from AWS region_index.json
 make generate
 
-# Skip generation when upstream anchor region (default: us-east-1) and Spot Advisor match LATEST
-go run ./cmd/generate --output-dir dist/rates --regions all --latest-file LATEST --anchor-region ap-southeast-3
+# Skip generation when upstream anchor region (defaults to LATEST AnchorRegion, then us-east-1) and Spot Advisor match LATEST
+go run ./cmd/generate --output-dir dist/rates --regions all --latest-file LATEST
+# Override anchor region explicitly
+go run ./cmd/generate --output-dir dist/rates --regions all --latest-file LATEST --anchor-region us-east-1
 ```
 
 Build the OCI image locally after generating `dist/rates`:

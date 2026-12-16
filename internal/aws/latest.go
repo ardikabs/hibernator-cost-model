@@ -18,15 +18,24 @@ import (
 // upstream EC2 and RDS price lists have changed since the last build.
 const DefaultAnchorRegion = "us-east-1"
 
+// KeyAnchorRegion is the key name used in LATEST to record the anchor region
+// that the tracked offer versions were fetched from.
+const KeyAnchorRegion = "AnchorRegion"
+
 // LatestVersions tracks the upstream source versions recorded for the most
 // recent rate-card build (as stored in the repository's LATEST file).
+// AnchorRegion is informational reference metadata identifying the AWS region
+// the EC2 and RDS versions came from; it does not participate in version
+// equality or change detection.
 type LatestVersions struct {
-	AmazonEC2   string
-	AmazonRDS   string
-	SpotAdvisor string
+	AnchorRegion string
+	AmazonEC2    string
+	AmazonRDS    string
+	SpotAdvisor  string
 }
 
-// Equal reports whether v and other have identical versions for every tracked source.
+// Equal reports whether v and other have identical versions for every tracked
+// offer source. AnchorRegion is informational only and is intentionally ignored.
 func (v LatestVersions) Equal(other LatestVersions) bool {
 	return v.AmazonEC2 == other.AmazonEC2 &&
 		v.AmazonRDS == other.AmazonRDS &&
@@ -52,6 +61,9 @@ func (v LatestVersions) Changes(next LatestVersions) []string {
 // Format serializes v into the canonical KEY=VALUE representation written to LATEST.
 func (v LatestVersions) Format() string {
 	var b strings.Builder
+	if v.AnchorRegion != "" {
+		fmt.Fprintf(&b, "%s=%s\n", KeyAnchorRegion, v.AnchorRegion)
+	}
 	fmt.Fprintf(&b, "%s=%s\n", OfferEC2, v.AmazonEC2)
 	fmt.Fprintf(&b, "%s=%s\n", OfferRDS, v.AmazonRDS)
 	fmt.Fprintf(&b, "%s=%s\n", OfferSpot, v.SpotAdvisor)
@@ -97,6 +109,8 @@ func ParseLatest(r io.Reader) (LatestVersions, error) {
 			return LatestVersions{}, fmt.Errorf("line %d: empty key in %q", lineNo, line)
 		}
 		switch key {
+		case KeyAnchorRegion:
+			out.AnchorRegion = val
 		case OfferEC2:
 			out.AmazonEC2 = val
 		case OfferRDS:

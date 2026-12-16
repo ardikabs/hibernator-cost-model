@@ -317,12 +317,17 @@ func TestGenerate_LatestFileBuildsOnChangeOrMissingOrForce(t *testing.T) {
 			if err != nil || !exists {
 				t.Fatalf("ReadLatestFile: exists=%v err=%v", exists, err)
 			}
-			wantLatest := aws.LatestVersions{
-				AmazonEC2:   "20261214215958",
-				AmazonRDS:   "20261214210433",
-				SpotAdvisor: "2026-03-20",
+			wantAnchor := tc.anchorRegion
+			if wantAnchor == "" {
+				wantAnchor = aws.DefaultAnchorRegion
 			}
-			if !gotLatest.Equal(wantLatest) {
+			wantLatest := aws.LatestVersions{
+				AnchorRegion: wantAnchor,
+				AmazonEC2:    "20261214215958",
+				AmazonRDS:    "20261214210433",
+				SpotAdvisor:  "2026-03-20",
+			}
+			if gotLatest != wantLatest {
 				t.Errorf("updated LATEST = %+v, want %+v", gotLatest, wantLatest)
 			}
 		})
@@ -381,11 +386,172 @@ func TestGenerate_LatestFileCustomAnchorNotInTargetRegions(t *testing.T) {
 		t.Fatalf("ReadLatestFile: exists=%v err=%v", exists, err)
 	}
 	want := aws.LatestVersions{
-		AmazonEC2:   "20261220000001",
-		AmazonRDS:   "20261220000002",
-		SpotAdvisor: "2026-03-20",
+		AnchorRegion: "ap-southeast-3",
+		AmazonEC2:    "20261220000001",
+		AmazonRDS:    "20261220000002",
+		SpotAdvisor:  "2026-03-20",
 	}
-	if !got.Equal(want) {
+	if got != want {
 		t.Errorf("LATEST = %+v, want anchor versions %+v", got, want)
 	}
+}
+
+func TestGenerate_LatestFileAnchorRegionFallbackAndInformationalChange(t *testing.T) {
+	ec2 := readSeedFixture(t, "ec2-excerpt.json")
+	rds := readSeedFixture(t, "rds-excerpt.json")
+	spot := readSeedFixture(t, "spot-excerpt.json")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/offers/v1.0/aws/AmazonEC2/current/region_index.json":
+			_, _ = w.Write([]byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/us-east-1/index.json"},"eu-west-1":{"regionCode":"eu-west-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/eu-west-1/index.json"},"ap-southeast-3":{"regionCode":"ap-southeast-3","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261220000001/ap-southeast-3/index.json"}}}`))
+		case "/offers/v1.0/aws/AmazonRDS/current/region_index.json":
+			_, _ = w.Write([]byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/us-east-1/index.json"},"eu-west-1":{"regionCode":"eu-west-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/eu-west-1/index.json"},"ap-southeast-3":{"regionCode":"ap-southeast-3","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261220000002/ap-southeast-3/index.json"}}}`))
+		case "/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.json":
+			_, _ = w.Write(ec2)
+		case "/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json":
+			_, _ = w.Write(rds)
+		case "/spot-advisor-data.json":
+			w.Header().Set("Last-Modified", "Fri, 20 Mar 2026 23:38:55 GMT")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(spot)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	newFetcher := func() *aws.Fetcher {
+		f := aws.NewFetcher(aws.NewHTTPClientWithConfig(aws.HTTPClientConfig{RetryMax: 0}))
+		f.BaseURL = srv.URL
+		f.SpotURL = srv.URL + "/spot-advisor-data.json"
+		f.BodyRetryDelay = 0
+		return f
+	}
+
+	t.Run("omitted anchor-region falls back to LATEST AnchorRegion and skips when up to date", func(t *testing.T) {
+		outDir := t.TempDir()
+		latestPath := filepath.Join(t.TempDir(), "LATEST")
+		initial := "AnchorRegion=ap-southeast-3\nAmazonEC2=20261220000001\nAmazonRDS=20261220000002\nSpotAdvisor=2026-03-20\n"
+		if err := os.WriteFile(latestPath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		cfg := config{
+			outputDir:   outDir,
+			regions:     "us-east-1",
+			concurrency: 1,
+			latestFile:  latestPath,
+		}
+		if err := runWithFetcher(context.Background(), cfg, newFetcher(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+			t.Fatalf("runWithFetcher: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "up to date (anchor=ap-southeast-3)") {
+			t.Errorf("stdout = %q, want up to date for ap-southeast-3", stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "manifest.json")); !os.IsNotExist(err) {
+			t.Errorf("manifest.json should not be generated when up to date")
+		}
+	})
+
+	t.Run("anchor-region override with matching offers skips and reports informational change", func(t *testing.T) {
+		outDir := t.TempDir()
+		latestPath := filepath.Join(t.TempDir(), "LATEST")
+		initial := "AnchorRegion=eu-west-1\nAmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n"
+		if err := os.WriteFile(latestPath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		cfg := config{
+			outputDir:    outDir,
+			regions:      "us-east-1",
+			concurrency:  1,
+			latestFile:   latestPath,
+			anchorRegion: "us-east-1",
+		}
+		if err := runWithFetcher(context.Background(), cfg, newFetcher(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+			t.Fatalf("runWithFetcher: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "up to date (anchor=us-east-1, changed from eu-west-1)") {
+			t.Errorf("stdout = %q, want informational anchor change notice", stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "manifest.json")); !os.IsNotExist(err) {
+			t.Errorf("manifest.json should not be generated when only AnchorRegion changed")
+		}
+	})
+
+	t.Run("anchor-region override on rebuild reports change and updates recorded AnchorRegion", func(t *testing.T) {
+		outDir := t.TempDir()
+		latestPath := filepath.Join(t.TempDir(), "LATEST")
+		initial := "AnchorRegion=ap-southeast-3\nAmazonEC2=20261201000000\nAmazonRDS=20261220000002\nSpotAdvisor=2026-03-20\n"
+		if err := os.WriteFile(latestPath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		cfg := config{
+			outputDir:    outDir,
+			regions:      "us-east-1",
+			concurrency:  1,
+			latestFile:   latestPath,
+			anchorRegion: "us-east-1",
+		}
+		if err := runWithFetcher(context.Background(), cfg, newFetcher(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+			t.Fatalf("runWithFetcher: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "upstream changes detected (anchor=us-east-1, changed from ap-southeast-3)") {
+			t.Errorf("stdout = %q, want anchor change notice on rebuild", stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "updated "+latestPath+" (anchor=us-east-1, changed from ap-southeast-3)") {
+			t.Errorf("stdout = %q, want updated LATEST notice with anchor change", stdout.String())
+		}
+
+		got, exists, err := aws.ReadLatestFile(latestPath)
+		if err != nil || !exists {
+			t.Fatalf("ReadLatestFile: exists=%v err=%v", exists, err)
+		}
+		want := aws.LatestVersions{
+			AnchorRegion: "us-east-1",
+			AmazonEC2:    "20261214215958",
+			AmazonRDS:    "20261214210433",
+			SpotAdvisor:  "2026-03-20",
+		}
+		if got != want {
+			t.Errorf("updated LATEST = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("invalid AnchorRegion in LATEST errors when omitted and is overridden by explicit flag", func(t *testing.T) {
+		latestPath := filepath.Join(t.TempDir(), "LATEST")
+		initial := "AnchorRegion=../bad\nAmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n"
+		if err := os.WriteFile(latestPath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := runWithFetcher(context.Background(), config{
+			outputDir:   t.TempDir(),
+			regions:     "us-east-1",
+			concurrency: 1,
+			latestFile:  latestPath,
+		}, newFetcher(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "invalid anchor-region") {
+			t.Fatalf("expected invalid anchor-region error, got %v", err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if err := runWithFetcher(context.Background(), config{
+			outputDir:    t.TempDir(),
+			regions:      "us-east-1",
+			concurrency:  1,
+			latestFile:   latestPath,
+			anchorRegion: "us-east-1",
+		}, newFetcher(), time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+			t.Fatalf("explicit override failed: %v", err)
+		}
+	})
 }
