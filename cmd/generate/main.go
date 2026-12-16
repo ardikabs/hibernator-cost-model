@@ -37,6 +37,9 @@ type config struct {
 	baseURL      string
 	spotURL      string
 	allowPartial bool
+	latestFile   string
+	anchorRegion string
+	force        bool
 }
 
 func main() {
@@ -49,6 +52,9 @@ func main() {
 	flag.StringVar(&cfg.baseURL, "base-url", aws.DefaultBaseURL, "AWS Pricing API base URL")
 	flag.StringVar(&cfg.spotURL, "spot-url", aws.DefaultSpotURL, "AWS Spot Advisor JSON URL")
 	flag.BoolVar(&cfg.allowPartial, "allow-partial", false, "Continue if individual regions or Spot Advisor fail")
+	flag.StringVar(&cfg.latestFile, "latest-file", "", "Optional LATEST version tracking file; skips generation when anchor region and Spot Advisor are unchanged")
+	flag.StringVar(&cfg.anchorRegion, "anchor-region", aws.DefaultAnchorRegion, "AWS region used as the version check anchor when --latest-file is set")
+	flag.BoolVar(&cfg.force, "force", false, "Force fresh generation even when --latest-file matches upstream versions")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -82,6 +88,47 @@ func run(ctx context.Context, cfg config, stdout, stderr io.Writer) error {
 func runWithFetcher(ctx context.Context, cfg config, fetcher aws.RateFetcher, now time.Time, stdout, stderr io.Writer) error {
 	sp := newSpinner(stderr, isTerminal(stderr))
 	defer sp.Stop()
+
+	anchorRegion := strings.TrimSpace(cfg.anchorRegion)
+	if anchorRegion == "" {
+		anchorRegion = aws.DefaultAnchorRegion
+	}
+
+	var (
+		currentLatest  aws.LatestVersions
+		upstreamLatest aws.LatestVersions
+		hasLatest      bool
+	)
+	if cfg.latestFile != "" {
+		if !v1.ValidRegion(anchorRegion) {
+			return fmt.Errorf("invalid anchor-region %q", anchorRegion)
+		}
+		var err error
+		currentLatest, hasLatest, err = aws.ReadLatestFile(cfg.latestFile)
+		if err != nil {
+			return err
+		}
+
+		sp.SetStatus(fmt.Sprintf("Checking upstream versions (anchor=%s)...", anchorRegion))
+		upstreamLatest, err = fetcher.FetchLatest(ctx, anchorRegion)
+		if err != nil {
+			return fmt.Errorf("check latest versions (anchor=%s): %w", anchorRegion, err)
+		}
+
+		if !cfg.force && hasLatest && currentLatest.Equal(upstreamLatest) {
+			sp.Stop()
+			fmt.Fprintf(stdout, "up to date (anchor=%s): %s\n", anchorRegion, upstreamLatest)
+			return nil
+		}
+		switch {
+		case cfg.force:
+			sp.Printf(stdout, "forcing generation (anchor=%s): %s\n", anchorRegion, upstreamLatest)
+		case !hasLatest:
+			sp.Printf(stdout, "latest file %s not found; generating fresh rate cards (anchor=%s): %s\n", cfg.latestFile, anchorRegion, upstreamLatest)
+		default:
+			sp.Printf(stdout, "upstream changes detected (anchor=%s): %s\n", anchorRegion, strings.Join(currentLatest.Changes(upstreamLatest), ", "))
+		}
+	}
 
 	sp.SetStatus("Resolving target AWS regions...")
 	regions, allMode, err := resolveRegions(ctx, fetcher, cfg.regions)
@@ -192,9 +239,62 @@ func runWithFetcher(ctx context.Context, cfg config, fetcher aws.RateFetcher, no
 		return err
 	}
 
+	var recordedLatest aws.LatestVersions
+	if cfg.latestFile != "" {
+		recordedLatest = resolveRecordedLatest(upstreamLatest, currentLatest, hasLatest, anchorRegion, slices, spotSource)
+		if err := os.MkdirAll(filepath.Dir(cfg.latestFile), 0o755); err != nil {
+			return fmt.Errorf("create latest file directory for %s: %w", cfg.latestFile, err)
+		}
+		if err := writeFileAtomic(cfg.latestFile, []byte(recordedLatest.Format()), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", cfg.latestFile, err)
+		}
+	}
+
 	sp.Stop()
 	fmt.Fprintf(stdout, "generated manifest.json (version=%s, regions=%d)\n", manifest.Version, len(manifest.Providers["aws"].Regions))
+	if cfg.latestFile != "" {
+		fmt.Fprintf(stdout, "updated %s (%s)\n", cfg.latestFile, recordedLatest)
+	}
 	return nil
+}
+
+func resolveRecordedLatest(
+	upstream aws.LatestVersions,
+	current aws.LatestVersions,
+	hasCurrent bool,
+	anchorRegion string,
+	slices map[string]v1.RateCard,
+	spotSource v1.SourceEntry,
+) aws.LatestVersions {
+	next := upstream
+	if card, ok := slices[anchorRegion]; ok && card.Source != nil {
+		for _, e := range card.Source.Entries {
+			switch e.Offer {
+			case aws.OfferEC2:
+				if e.Version != "" {
+					next.AmazonEC2 = e.Version
+				}
+			case aws.OfferRDS:
+				if e.Version != "" {
+					next.AmazonRDS = e.Version
+				}
+			case aws.OfferSpot:
+				if e.PublishedAt != "" {
+					next.SpotAdvisor = e.PublishedAt
+				}
+			}
+		}
+	}
+	if spotSource.Offer != "" && spotSource.PublishedAt != "" {
+		next.SpotAdvisor = spotSource.PublishedAt
+	} else if spotSource.Offer == "" {
+		if hasCurrent {
+			next.SpotAdvisor = current.SpotAdvisor
+		} else {
+			next.SpotAdvisor = ""
+		}
+	}
+	return next
 }
 
 func processRegion(

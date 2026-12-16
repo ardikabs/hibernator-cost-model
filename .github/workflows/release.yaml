@@ -1,24 +1,43 @@
 name: Release
 
 run-name: >-
-  Release - ${{ inputs.date != '' && format('v1-{0}', inputs.date) || 'v1' }}
+  Release - ${{ inputs.date != '' && inputs.date != 'today' && format('v1-{0}', inputs.date) || 'v1' }}
 
 on:
+  schedule:
+    # Every Sunday at 00:00 UTC.
+    - cron: "0 0 * * 0"
+
   workflow_dispatch:
     inputs:
       date:
-        description: "Optional snapshot date tag override (YYYYMMDD, defaults to today UTC)"
+        description: "Snapshot date tag (YYYYMMDD, or 'today' for current UTC date)"
         required: false
+        default: "today"
         type: string
       regions:
         description: "Comma-separated AWS regions or 'all'"
         required: false
         default: "all"
         type: string
+      anchor_region:
+        description: "AWS region for LATEST check (or 'default' for vars.ANCHOR_REGION / us-east-1)"
+        required: false
+        default: "default"
+        type: string
+      force:
+        description: "Force fresh generation even if LATEST matches upstream versions"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write
   packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/hibernator-cost-model
@@ -36,13 +55,15 @@ jobs:
 
       - name: Compute image tags
         id: tags
+        env:
+          INPUT_DATE: ${{ inputs.date }}
         run: |
-          tag_date="${{ inputs.date }}"
-          if [ -z "${tag_date}" ]; then
+          tag_date="${INPUT_DATE}"
+          if [ -z "${tag_date}" ] || [ "${tag_date}" = "today" ]; then
             tag_date="$(date -u +%Y%m%d)"
           fi
           if ! [[ "${tag_date}" =~ ^[0-9]{8}$ ]]; then
-            echo "error: date must be YYYYMMDD, got '${tag_date}'" >&2
+            echo "error: date must be YYYYMMDD or 'today', got '${tag_date}'" >&2
             exit 1
           fi
           version="${tag_date:0:4}-${tag_date:4:2}-${tag_date:6:2}"
@@ -51,25 +72,48 @@ jobs:
           echo "tags=${IMAGE_NAME}:v1-${tag_date},${IMAGE_NAME}:v1" >> "$GITHUB_OUTPUT"
 
       - name: Generate rate cards
+        id: generate
+        env:
+          TARGET_REGIONS: ${{ inputs.regions || 'all' }}
+          TARGET_VERSION: ${{ steps.tags.outputs.version }}
+          ANCHOR_REGION: ${{ (inputs.anchor_region != '' && inputs.anchor_region != 'default') && inputs.anchor_region || vars.ANCHOR_REGION || 'us-east-1' }}
+          FORCE_GENERATE: ${{ inputs.force == true && 'true' || 'false' }}
         run: |
-          go run ./cmd/generate \
-            --output-dir dist/rates \
-            --regions "${{ inputs.regions || 'all' }}" \
-            --version "${{ steps.tags.outputs.version }}" \
+          args=(
+            --output-dir dist/rates
+            --regions "${TARGET_REGIONS}"
+            --version "${TARGET_VERSION}"
             --concurrency 2
+            --latest-file LATEST
+            --anchor-region "${ANCHOR_REGION}"
+          )
+          if [ "${FORCE_GENERATE}" = "true" ]; then
+            args+=(--force)
+          fi
+          go run ./cmd/generate "${args[@]}"
+          echo "anchor_region=${ANCHOR_REGION}" >> "$GITHUB_OUTPUT"
+          if [ -f dist/rates/manifest.json ]; then
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Verify generated bundle
+        if: steps.generate.outputs.generated == 'true'
         run: |
           test -f dist/rates/manifest.json
           ls -lh dist/rates/aws/
 
       - name: Set up QEMU
+        if: steps.generate.outputs.generated == 'true'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
+        if: steps.generate.outputs.generated == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: steps.generate.outputs.generated == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -77,6 +121,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push OCI image
+        if: steps.generate.outputs.generated == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -89,12 +134,41 @@ jobs:
             org.opencontainers.image.version=v1-${{ steps.tags.outputs.date }}
             org.opencontainers.image.licenses=Apache-2.0
 
+      - name: Commit updated LATEST
+        if: steps.generate.outputs.generated == 'true' && github.ref == 'refs/heads/main'
+        run: |
+          if [ -z "$(git status --porcelain -- LATEST)" ]; then
+            echo "LATEST unchanged; skipping commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add LATEST
+          git commit -m "chore(release): v1-${{ steps.tags.outputs.date }} [skip ci]"
+          git push origin HEAD:main
+
       - name: Write job summary
+        env:
+          GENERATED: ${{ steps.generate.outputs.generated }}
+          ANCHOR_REGION: ${{ steps.generate.outputs.anchor_region }}
         run: |
           {
-            echo "### Published \`v1-${{ steps.tags.outputs.date }}\`"
-            echo ""
-            echo "- **Pinned tag:** \`${IMAGE_NAME}:v1-${{ steps.tags.outputs.date }}\`"
-            echo "- **Floating tag:** \`${IMAGE_NAME}:v1\`"
-            echo "- **Regions:** $(ls dist/rates/aws/*.json | wc -l | tr -d ' ')"
+            if [ "${GENERATED}" = "true" ]; then
+              echo "### Published \`v1-${{ steps.tags.outputs.date }}\`"
+              echo ""
+              echo "- **Pinned tag:** \`${IMAGE_NAME}:v1-${{ steps.tags.outputs.date }}\`"
+              echo "- **Floating tag:** \`${IMAGE_NAME}:v1\`"
+              echo "- **Regions:** $(ls dist/rates/aws/*.json | wc -l | tr -d ' ')"
+              echo "- **Anchor region:** \`${ANCHOR_REGION}\`"
+            else
+              echo "### Skipped — rate cards are up to date"
+              echo ""
+              echo "- **Anchor region:** \`${ANCHOR_REGION}\`"
+            fi
+            if [ -f LATEST ]; then
+              echo ""
+              echo '```text'
+              cat LATEST
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

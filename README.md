@@ -80,7 +80,15 @@ Each regional rate card contains rates **only** for its `defaultRegion`, rounded
 
 ## Image Tags & Releases
 
-Releases are triggered manually via GitHub Actions (`Release` workflow, `workflow_dispatch`). Each run automatically stamps the current UTC date (or an optional `YYYYMMDD` override) and publishes two tags pointing to the same multi-arch OCI manifest:
+Releases run on a weekly schedule (every Sunday at `00:00` UTC) and can also be triggered manually via GitHub Actions (`Release` workflow, `workflow_dispatch`).
+
+Before downloading regional price lists, `cmd/generate` checks upstream `AmazonEC2` and `AmazonRDS` versions (via `region_index.json` for a configurable anchor region) plus the `SpotAdvisor` `Last-Modified` date against the repository's [`LATEST`](LATEST) file:
+
+- If all three match `LATEST` (and `force` is not set), generation and image publishing are skipped.
+- If any upstream source changed (or `force` is enabled), the workflow builds fresh rate cards, pushes two multi-arch OCI tags pointing to the same manifest, and commits the updated `LATEST` file to `main` with `chore(release): v1-YYYYMMDD [skip ci]`.
+- The anchor region defaults to `us-east-1` and can be configured via the repository variable `ANCHOR_REGION` (for scheduled runs) or the `anchor_region` workflow input (for manual runs).
+
+Published OCI tags:
 
 - **`v1-YYYYMMDD`** (e.g. `ghcr.io/ardikabs/hibernator-cost-model:v1-20261215`) — immutable pinned snapshot for deterministic / GitOps deployments.
 - **`v1`** (`ghcr.io/ardikabs/hibernator-cost-model:v1`) — floating tag always pointing to the latest `v1` snapshot.
@@ -148,6 +156,9 @@ go run ./cmd/generate --output-dir dist/rates --regions us-east-1,eu-west-1
 
 # All commercial/GovCloud USD regions discovered from AWS region_index.json
 make generate
+
+# Skip generation when upstream anchor region (default: us-east-1) and Spot Advisor match LATEST
+go run ./cmd/generate --output-dir dist/rates --regions all --latest-file LATEST --anchor-region ap-southeast-3
 ```
 
 Build the OCI image locally after generating `dist/rates`:

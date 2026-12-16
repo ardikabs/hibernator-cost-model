@@ -36,12 +36,15 @@ func newMockPricingServer(t *testing.T) *httptest.Server {
 	ec2 := readSeedFixture(t, "ec2-excerpt.json")
 	rds := readSeedFixture(t, "rds-excerpt.json")
 	spot := readSeedFixture(t, "spot-excerpt.json")
-	regionIndex := []byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{},"eu-west-1":{},"ap-east-2":{},"cn-north-1":{}}}`)
+	ec2RegionIndex := []byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/us-east-1/index.json"},"eu-west-1":{"regionCode":"eu-west-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/eu-west-1/index.json"},"ap-east-2":{"regionCode":"ap-east-2","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/ap-east-2/index.json"},"cn-north-1":{}}}`)
+	rdsRegionIndex := []byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/us-east-1/index.json"},"eu-west-1":{"regionCode":"eu-west-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/eu-west-1/index.json"}}}`)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/offers/v1.0/aws/AmazonEC2/current/region_index.json":
-			_, _ = w.Write(regionIndex)
+			_, _ = w.Write(ec2RegionIndex)
+		case "/offers/v1.0/aws/AmazonRDS/current/region_index.json":
+			_, _ = w.Write(rdsRegionIndex)
 		case "/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.json",
 			"/offers/v1.0/aws/AmazonEC2/current/eu-west-1/index.json":
 			_, _ = w.Write(ec2)
@@ -50,7 +53,9 @@ func newMockPricingServer(t *testing.T) *httptest.Server {
 			_, _ = w.Write(rds)
 		case "/spot-advisor-data.json":
 			w.Header().Set("Last-Modified", "Fri, 20 Mar 2026 23:38:55 GMT")
-			_, _ = w.Write(spot)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(spot)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -194,5 +199,193 @@ func TestGenerate_PreviousDirRetentionCheck(t *testing.T) {
 	err = runWithFetcher(context.Background(), cfg, fetcher, time.Now().UTC(), &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "retention") {
 		t.Fatalf("expected retention error, got %v", err)
+	}
+}
+
+func TestGenerate_LatestFileSkipsWhenUpToDate(t *testing.T) {
+	srv := newMockPricingServer(t)
+	outDir := t.TempDir()
+	latestPath := filepath.Join(t.TempDir(), "LATEST")
+	initial := "AmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n"
+	if err := os.WriteFile(latestPath, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fetcher := aws.NewFetcher(aws.NewHTTPClientWithConfig(aws.HTTPClientConfig{RetryMax: 0}))
+	fetcher.BaseURL = srv.URL
+	fetcher.SpotURL = srv.URL + "/spot-advisor-data.json"
+	fetcher.BodyRetryDelay = 0
+
+	var stdout, stderr bytes.Buffer
+	cfg := config{
+		outputDir:    outDir,
+		regions:      "us-east-1",
+		concurrency:  1,
+		latestFile:   latestPath,
+		anchorRegion: "us-east-1",
+	}
+
+	if err := runWithFetcher(context.Background(), cfg, fetcher, time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+		t.Fatalf("runWithFetcher: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "up to date (anchor=us-east-1)") {
+		t.Errorf("stdout = %q, want up to date notice", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "manifest.json")); !os.IsNotExist(err) {
+		t.Errorf("manifest.json should not be generated when up to date")
+	}
+}
+
+func TestGenerate_LatestFileBuildsOnChangeOrMissingOrForce(t *testing.T) {
+	cases := []struct {
+		name         string
+		initial      string // empty means file does not exist
+		anchorRegion string
+		force        bool
+		wantLog      string
+	}{
+		{
+			name:         "missing LATEST generates and writes file",
+			initial:      "",
+			anchorRegion: "", // defaults to us-east-1
+			wantLog:      "not found; generating fresh rate cards (anchor=us-east-1)",
+		},
+		{
+			name:         "EC2 change triggers rebuild",
+			initial:      "AmazonEC2=20261201000000\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n",
+			anchorRegion: "us-east-1",
+			wantLog:      "AmazonEC2: 20261201000000 -> 20261214215958",
+		},
+		{
+			name:         "RDS change triggers rebuild",
+			initial:      "AmazonEC2=20261214215958\nAmazonRDS=20261201000000\nSpotAdvisor=2026-03-20\n",
+			anchorRegion: "eu-west-1",
+			wantLog:      "AmazonRDS: 20261201000000 -> 20261214210433",
+		},
+		{
+			name:         "SpotAdvisor change triggers rebuild",
+			initial:      "AmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-01-01\n",
+			anchorRegion: "us-east-1",
+			wantLog:      "SpotAdvisor: 2026-01-01 -> 2026-03-20",
+		},
+		{
+			name:         "force bypasses matching LATEST",
+			initial:      "AmazonEC2=20261214215958\nAmazonRDS=20261214210433\nSpotAdvisor=2026-03-20\n",
+			anchorRegion: "us-east-1",
+			force:        true,
+			wantLog:      "forcing generation (anchor=us-east-1)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newMockPricingServer(t)
+			outDir := t.TempDir()
+			latestPath := filepath.Join(t.TempDir(), "LATEST")
+			if tc.initial != "" {
+				if err := os.WriteFile(latestPath, []byte(tc.initial), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			fetcher := aws.NewFetcher(aws.NewHTTPClientWithConfig(aws.HTTPClientConfig{RetryMax: 0}))
+			fetcher.BaseURL = srv.URL
+			fetcher.SpotURL = srv.URL + "/spot-advisor-data.json"
+			fetcher.BodyRetryDelay = 0
+
+			var stdout, stderr bytes.Buffer
+			cfg := config{
+				outputDir:    outDir,
+				regions:      "us-east-1,eu-west-1",
+				concurrency:  2,
+				latestFile:   latestPath,
+				anchorRegion: tc.anchorRegion,
+				force:        tc.force,
+			}
+
+			if err := runWithFetcher(context.Background(), cfg, fetcher, time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+				t.Fatalf("runWithFetcher: %v\nstderr: %s", err, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), tc.wantLog) {
+				t.Errorf("stdout = %q, want substring %q", stdout.String(), tc.wantLog)
+			}
+			if _, err := os.Stat(filepath.Join(outDir, "manifest.json")); err != nil {
+				t.Fatalf("manifest.json missing after rebuild: %v", err)
+			}
+
+			gotLatest, exists, err := aws.ReadLatestFile(latestPath)
+			if err != nil || !exists {
+				t.Fatalf("ReadLatestFile: exists=%v err=%v", exists, err)
+			}
+			wantLatest := aws.LatestVersions{
+				AmazonEC2:   "20261214215958",
+				AmazonRDS:   "20261214210433",
+				SpotAdvisor: "2026-03-20",
+			}
+			if !gotLatest.Equal(wantLatest) {
+				t.Errorf("updated LATEST = %+v, want %+v", gotLatest, wantLatest)
+			}
+		})
+	}
+}
+
+func TestGenerate_LatestFileCustomAnchorNotInTargetRegions(t *testing.T) {
+	ec2 := readSeedFixture(t, "ec2-excerpt.json")
+	rds := readSeedFixture(t, "rds-excerpt.json")
+	spot := readSeedFixture(t, "spot-excerpt.json")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/offers/v1.0/aws/AmazonEC2/current/region_index.json":
+			_, _ = w.Write([]byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/us-east-1/index.json"},"ap-southeast-3":{"regionCode":"ap-southeast-3","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261220000001/ap-southeast-3/index.json"}}}`))
+		case "/offers/v1.0/aws/AmazonRDS/current/region_index.json":
+			_, _ = w.Write([]byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/us-east-1/index.json"},"ap-southeast-3":{"regionCode":"ap-southeast-3","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261220000002/ap-southeast-3/index.json"}}}`))
+		case "/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.json":
+			_, _ = w.Write(ec2)
+		case "/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json":
+			_, _ = w.Write(rds)
+		case "/spot-advisor-data.json":
+			w.Header().Set("Last-Modified", "Fri, 20 Mar 2026 23:38:55 GMT")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(spot)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	outDir := t.TempDir()
+	latestPath := filepath.Join(t.TempDir(), "LATEST")
+
+	fetcher := aws.NewFetcher(aws.NewHTTPClientWithConfig(aws.HTTPClientConfig{RetryMax: 0}))
+	fetcher.BaseURL = srv.URL
+	fetcher.SpotURL = srv.URL + "/spot-advisor-data.json"
+	fetcher.BodyRetryDelay = 0
+
+	var stdout, stderr bytes.Buffer
+	cfg := config{
+		outputDir:    outDir,
+		regions:      "us-east-1",
+		concurrency:  1,
+		latestFile:   latestPath,
+		anchorRegion: "ap-southeast-3",
+	}
+
+	if err := runWithFetcher(context.Background(), cfg, fetcher, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), &stdout, &stderr); err != nil {
+		t.Fatalf("runWithFetcher: %v", err)
+	}
+
+	got, exists, err := aws.ReadLatestFile(latestPath)
+	if err != nil || !exists {
+		t.Fatalf("ReadLatestFile: exists=%v err=%v", exists, err)
+	}
+	want := aws.LatestVersions{
+		AmazonEC2:   "20261220000001",
+		AmazonRDS:   "20261220000002",
+		SpotAdvisor: "2026-03-20",
+	}
+	if !got.Equal(want) {
+		t.Errorf("LATEST = %+v, want anchor versions %+v", got, want)
 	}
 }

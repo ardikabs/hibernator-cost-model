@@ -122,6 +122,7 @@ type RateFetcher interface {
 	FetchRegions(ctx context.Context) ([]string, error)
 	FetchRegion(ctx context.Context, region string, engines []EngineMapping) (RegionData, error)
 	FetchSpot(ctx context.Context) (SpotAdvisor, v1.SourceEntry, error)
+	FetchLatest(ctx context.Context, anchorRegion string) (LatestVersions, error)
 }
 
 var _ RateFetcher = (*Fetcher)(nil)
@@ -172,8 +173,13 @@ func (f *Fetcher) priceListURL(offer, region string) string {
 	return f.offerURL(offer, region+"/index.json")
 }
 
+type regionIndexEntry struct {
+	RegionCode        string `json:"regionCode"`
+	CurrentVersionURL string `json:"currentVersionUrl"`
+}
+
 type regionIndexDocument struct {
-	Regions map[string]json.RawMessage `json:"regions"`
+	Regions map[string]regionIndexEntry `json:"regions"`
 }
 
 // FetchRegions fetches AWS's EC2 regional index and returns a sorted list of
@@ -267,6 +273,94 @@ func (f *Fetcher) FetchSpot(ctx context.Context) (SpotAdvisor, v1.SourceEntry, e
 	}
 	entry.URL = f.SpotURL
 	return spot, entry, nil
+}
+
+// FetchLatest queries the lightweight EC2 and RDS region_index.json endpoints
+// for anchorRegion and issues a HEAD request for Spot Advisor, returning the
+// upstream source versions without downloading the full regional price lists.
+func (f *Fetcher) FetchLatest(ctx context.Context, anchorRegion string) (LatestVersions, error) {
+	if !v1.ValidRegion(anchorRegion) {
+		return LatestVersions{}, fmt.Errorf("invalid anchor region %q", anchorRegion)
+	}
+
+	ec2Ver, err := f.fetchOfferVersion(ctx, OfferEC2, anchorRegion)
+	if err != nil {
+		return LatestVersions{}, err
+	}
+	rdsVer, err := f.fetchOfferVersion(ctx, OfferRDS, anchorRegion)
+	if err != nil {
+		return LatestVersions{}, err
+	}
+	spotVer, err := f.fetchSpotVersion(ctx)
+	if err != nil {
+		return LatestVersions{}, err
+	}
+
+	return LatestVersions{
+		AmazonEC2:   ec2Ver,
+		AmazonRDS:   rdsVer,
+		SpotAdvisor: spotVer,
+	}, nil
+}
+
+func (f *Fetcher) fetchOfferVersion(ctx context.Context, offer, anchorRegion string) (string, error) {
+	url := f.regionIndexURL(offer)
+	var version string
+	err := f.fetch(ctx, http.MethodGet, url, func(_ http.Header, body io.Reader) error {
+		var doc regionIndexDocument
+		if err := json.NewDecoder(body).Decode(&doc); err != nil {
+			return fmt.Errorf("decode region_index: %w", wrapEOF(err))
+		}
+		entry, ok := doc.Regions[anchorRegion]
+		if !ok {
+			return fmt.Errorf("anchor region %q not found in region index", anchorRegion)
+		}
+		ver, err := extractVersionFromRegionURL(anchorRegion, entry.CurrentVersionURL)
+		if err != nil {
+			return err
+		}
+		version = ver
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("%s region_index: %w", offer, err)
+	}
+	return version, nil
+}
+
+func (f *Fetcher) fetchSpotVersion(ctx context.Context) (string, error) {
+	var published string
+	err := f.fetch(ctx, http.MethodHead, f.SpotURL, func(h http.Header, _ io.Reader) error {
+		modified, err := lastModified(h)
+		if err != nil {
+			return err
+		}
+		published = modified.UTC().Format(dateLayout)
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", OfferSpot, err)
+	}
+	return published, nil
+}
+
+// extractVersionFromRegionURL extracts the version segment from an AWS
+// region_index.json currentVersionUrl such as
+// "/offers/v1.0/aws/AmazonEC2/20261214215958/us-east-1/index.json".
+func extractVersionFromRegionURL(region, rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(rawURL, "/"))
+	if trimmed == "" {
+		return "", fmt.Errorf("anchor region %q has empty currentVersionUrl", region)
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 3 || parts[len(parts)-1] != "index.json" || parts[len(parts)-2] != region {
+		return "", fmt.Errorf("unexpected currentVersionUrl %q for anchor region %q", rawURL, region)
+	}
+	version := parts[len(parts)-3]
+	if version == "" || strings.EqualFold(version, "current") {
+		return "", fmt.Errorf("currentVersionUrl %q for anchor region %q does not contain a pinned version", rawURL, region)
+	}
+	return version, nil
 }
 
 func lastModified(h http.Header) (time.Time, error) {

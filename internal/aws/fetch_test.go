@@ -27,9 +27,10 @@ const (
 	fixtureEC2Version = "20261214215958"
 	fixtureRDSVersion = "20261214210433"
 
-	spotPath         = "/spot-advisor-data.json"
-	regionIndexPath  = "/offers/v1.0/aws/AmazonEC2/current/region_index.json"
-	spotLastModified = "Fri, 20 Mar 2026 23:38:55 GMT"
+	spotPath           = "/spot-advisor-data.json"
+	regionIndexPath    = "/offers/v1.0/aws/AmazonEC2/current/region_index.json"
+	rdsRegionIndexPath = "/offers/v1.0/aws/AmazonRDS/current/region_index.json"
+	spotLastModified   = "Fri, 20 Mar 2026 23:38:55 GMT"
 
 	// testRetryMax is the request-level retry budget of the test client, the
 	// same as production's, so request counts keep their meaning.
@@ -76,8 +77,8 @@ type fakeAWS struct {
 	total    int
 	handlers map[string]http.HandlerFunc
 
-	ec2, rds, spot, regionIndex []byte
-	spotModified                string
+	ec2, rds, spot, regionIndex, rdsRegionIndex []byte
+	spotModified                                string
 }
 
 func newFakeAWS(t *testing.T) *fakeAWS {
@@ -88,7 +89,8 @@ func newFakeAWS(t *testing.T) *fakeAWS {
 		ec2:          readFixture(t, "ec2-excerpt.json"),
 		rds:          readFixture(t, "rds-excerpt.json"),
 		spot:         readFixture(t, "spot-excerpt.json"),
-		regionIndex:  []byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{},"eu-west-1":{},"cn-north-1":{},"invalid/region":{}}}`),
+		regionIndex:  []byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/us-east-1/index.json"},"eu-west-1":{"regionCode":"eu-west-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261214215958/eu-west-1/index.json"},"ap-southeast-3":{"regionCode":"ap-southeast-3","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/20261215010101/ap-southeast-3/index.json"},"cn-north-1":{},"invalid/region":{}}}`),
+		rdsRegionIndex: []byte(`{"formatVersion":"v1.0","regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/us-east-1/index.json"},"eu-west-1":{"regionCode":"eu-west-1","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261214210433/eu-west-1/index.json"},"ap-southeast-3":{"regionCode":"ap-southeast-3","currentVersionUrl":"/offers/v1.0/aws/AmazonRDS/20261215020202/ap-southeast-3/index.json"}}}`),
 		spotModified: spotLastModified,
 	}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
@@ -111,6 +113,8 @@ func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == regionIndexPath:
 		w.Write(f.regionIndex)
+	case r.URL.Path == rdsRegionIndexPath:
+		w.Write(f.rdsRegionIndex)
 	case strings.HasPrefix(r.URL.Path, "/offers/v1.0/aws/AmazonEC2/current/") && strings.HasSuffix(r.URL.Path, "/index.json"):
 		w.Write(f.ec2)
 	case strings.HasPrefix(r.URL.Path, "/offers/v1.0/aws/AmazonRDS/current/") && strings.HasSuffix(r.URL.Path, "/index.json"):
@@ -160,7 +164,7 @@ func TestFetchRegions_FiltersAndSorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchRegions: %v", err)
 	}
-	want := []string{"eu-west-1", "us-east-1"}
+	want := []string{"ap-southeast-3", "eu-west-1", "us-east-1"}
 	if !reflect.DeepEqual(regions, want) {
 		t.Errorf("regions = %v, want %v", regions, want)
 	}
@@ -656,4 +660,86 @@ func TestFetcher_CancelParentContextMidBodyDoesNotRetry(t *testing.T) {
 	if gotRT != 1 {
 		t.Errorf("client round-trips = %d, want 1", gotRT)
 	}
+}
+
+func TestFetchLatest_ExtractsAnchorRegionAndSpotHead(t *testing.T) {
+	srv := newFakeAWS(t)
+
+	gotDefault, err := srv.fetcher().FetchLatest(context.Background(), DefaultAnchorRegion)
+	if err != nil {
+		t.Fatalf("FetchLatest(us-east-1): %v", err)
+	}
+	wantDefault := LatestVersions{
+		AmazonEC2:   fixtureEC2Version,
+		AmazonRDS:   fixtureRDSVersion,
+		SpotAdvisor: "2026-03-20",
+	}
+	if !gotDefault.Equal(wantDefault) {
+		t.Errorf("us-east-1 versions = %+v, want %+v", gotDefault, wantDefault)
+	}
+
+	// Verify it used lightweight region_index GETs and a HEAD for SpotAdvisor,
+	// without downloading any regional index.json body.
+	if got := srv.hitCount(http.MethodHead, spotPath); got != 1 {
+		t.Errorf("HEAD %s count = %d, want 1", spotPath, got)
+	}
+	if got := srv.hitCount(http.MethodGet, spotPath); got != 0 {
+		t.Errorf("GET %s count = %d, want 0", spotPath, got)
+	}
+	if got := srv.hitCount(http.MethodGet, "/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.json"); got != 0 {
+		t.Errorf("full EC2 index.json should not be downloaded during FetchLatest, got %d hits", got)
+	}
+
+	// Custom anchor region (e.g. ap-southeast-3) reads its own versioned URLs.
+	gotCustom, err := srv.fetcher().FetchLatest(context.Background(), "ap-southeast-3")
+	if err != nil {
+		t.Fatalf("FetchLatest(ap-southeast-3): %v", err)
+	}
+	wantCustom := LatestVersions{
+		AmazonEC2:   "20261215010101",
+		AmazonRDS:   "20261215020202",
+		SpotAdvisor: "2026-03-20",
+	}
+	if !gotCustom.Equal(wantCustom) {
+		t.Errorf("ap-southeast-3 versions = %+v, want %+v", gotCustom, wantCustom)
+	}
+}
+
+func TestFetchLatest_ErrorCases(t *testing.T) {
+	t.Run("invalid anchor region", func(t *testing.T) {
+		srv := newFakeAWS(t)
+		if _, err := srv.fetcher().FetchLatest(context.Background(), "../bad"); err == nil {
+			t.Fatal("expected error for invalid anchor region")
+		}
+		if srv.requests() != 0 {
+			t.Errorf("requests = %d, want 0", srv.requests())
+		}
+	})
+
+	t.Run("missing anchor region in index", func(t *testing.T) {
+		srv := newFakeAWS(t)
+		if _, err := srv.fetcher().FetchLatest(context.Background(), "sa-east-1"); err == nil || !strings.Contains(err.Error(), "sa-east-1") {
+			t.Fatalf("err = %v, want missing anchor region error", err)
+		}
+	})
+
+	t.Run("unpinned currentVersionUrl rejected", func(t *testing.T) {
+		srv := newFakeAWS(t)
+		srv.handle(regionIndexPath, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"regions":{"us-east-1":{"regionCode":"us-east-1","currentVersionUrl":"/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.json"}}}`))
+		})
+		if _, err := srv.fetcher().FetchLatest(context.Background(), "us-east-1"); err == nil || !strings.Contains(err.Error(), "pinned version") {
+			t.Fatalf("err = %v, want pinned version error", err)
+		}
+	})
+
+	t.Run("spot HEAD missing Last-Modified", func(t *testing.T) {
+		srv := newFakeAWS(t)
+		srv.handle(spotPath, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		if _, err := srv.fetcher().FetchLatest(context.Background(), "us-east-1"); err == nil || !strings.Contains(err.Error(), "Last-Modified") {
+			t.Fatalf("err = %v, want Last-Modified error", err)
+		}
+	})
 }
